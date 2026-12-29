@@ -451,6 +451,8 @@ func (h *handler) visitor(w http.ResponseWriter, r *http.Request) {
 	if err := out.Write(conn); err != nil {
 		if limited != nil && limited.exceeded {
 			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+		} else if timedOut(err, ctx) {
+			http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
 		} else {
 			http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		}
@@ -458,7 +460,7 @@ func (h *handler) visitor(w http.ResponseWriter, r *http.Request) {
 	}
 	response, err := http.ReadResponse(bufio.NewReader(&headerReader{r: conn, max: h.cfg.MaxHeaders}), out)
 	if err != nil {
-		if ctx.Err() != nil {
+		if timedOut(err, ctx) {
 			http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
 		} else {
 			http.Error(w, "Bad Gateway", http.StatusBadGateway)
@@ -486,6 +488,14 @@ func (h *handler) visitor(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func timedOut(err error, ctx context.Context) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 type activityConn struct {
 	net.Conn
 	idle  time.Duration
@@ -500,12 +510,22 @@ func (c *activityConn) deadline() time.Time {
 	return d
 }
 func (c *activityConn) Read(p []byte) (int, error) {
-	_ = c.SetReadDeadline(c.deadline())
-	return c.Conn.Read(p)
+	d := c.deadline()
+	_ = c.SetReadDeadline(d)
+	n, err := c.Conn.Read(p)
+	if err != nil && !time.Now().Before(d) {
+		return n, context.DeadlineExceeded
+	}
+	return n, err
 }
 func (c *activityConn) Write(p []byte) (int, error) {
-	_ = c.SetWriteDeadline(c.deadline())
-	return c.Conn.Write(p)
+	d := c.deadline()
+	_ = c.SetWriteDeadline(d)
+	n, err := c.Conn.Write(p)
+	if err != nil && !time.Now().Before(d) {
+		return n, context.DeadlineExceeded
+	}
+	return n, err
 }
 
 type headerReader struct {

@@ -322,7 +322,7 @@ func TestPendingRequestLimitAndDataBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := server.New(server.Config{Tokens: store, Zone: "tun.example.test", MaxRequests: 1, DataTimeout: 200 * time.Millisecond, RequestTimeout: 500 * time.Millisecond, MaxBody: 4, MaxHeaders: 100})
+	h := server.New(server.Config{Tokens: store, Zone: "tun.example.test", MaxRequests: 1, DataTimeout: 200 * time.Millisecond, RequestTimeout: 500 * time.Millisecond, IdleTimeout: 50 * time.Millisecond, MaxBody: 4, MaxHeaders: 100})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.Host, "127.0.0.1:") {
 			r.Host = "control.tun.example.test"
@@ -487,5 +487,36 @@ func TestPendingRequestLimitAndDataBinding(t *testing.T) {
 	case <-boundDone:
 	case <-time.After(time.Second):
 		t.Fatal("bound request hung")
+	}
+	idleResult := make(chan int, 1)
+	go func() {
+		res, e := visitor.Get(public + "/idle")
+		if e != nil {
+			idleResult <- 0
+			return
+		}
+		_ = res.Body.Close()
+		idleResult <- res.StatusCode
+	}()
+	ctxIdle, stopIdle := context.WithTimeout(context.Background(), time.Second)
+	defer stopIdle()
+	_, b, err = ws.Read(ctxIdle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = json.Unmarshal(b, &m)
+	badHeader.Set("Tun-Request-Id", m.RequestID)
+	idle, _, err := websocket.Dial(context.Background(), base+"/data", &websocket.DialOptions{HTTPHeader: badHeader})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = idle.CloseNow() }()
+	select {
+	case code := <-idleResult:
+		if code != 504 {
+			t.Fatalf("idle timeout status=%d", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("idle request hung")
 	}
 }
