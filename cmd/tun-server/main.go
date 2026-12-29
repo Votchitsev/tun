@@ -1,3 +1,79 @@
 package main
 
-func main() {}
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/Votchitsev/tun/internal/server"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: tun-server serve|token create|token revoke")
+	}
+	switch args[0] {
+	case "serve":
+		fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+		listen := fs.String("listen", "127.0.0.1:17890", "loopback listener")
+		zone := fs.String("zone", "tun.votchitsev.dev", "public DNS zone")
+		path := fs.String("tokens", "/var/lib/tun/tokens.json", "token store")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		host, _, err := net.SplitHostPort(*listen)
+		if err != nil {
+			return err
+		}
+		if host != "127.0.0.1" && host != "::1" {
+			return errors.New("listener must use a loopback address")
+		}
+		tokens, err := server.OpenTokens(*path)
+		if err != nil {
+			return err
+		}
+		h := server.New(server.Config{Tokens: tokens, Zone: *zone})
+		srv := &http.Server{Addr: *listen, Handler: h, ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 32 << 10}
+		return srv.ListenAndServe()
+	case "token":
+		if len(args) < 2 {
+			return errors.New("usage: tun-server token create|revoke")
+		}
+		fs := flag.NewFlagSet("token", flag.ContinueOnError)
+		path := fs.String("tokens", "/var/lib/tun/tokens.json", "token store")
+		name := fs.String("name", "", "token label")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		tokens, err := server.OpenTokens(*path)
+		if err != nil {
+			return err
+		}
+		switch args[1] {
+		case "create":
+			token, id, err := tokens.Create(*name)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("id: %s\ntoken: %s\n", id, token)
+			return nil
+		case "revoke":
+			if fs.NArg() != 1 {
+				return errors.New("token ID required")
+			}
+			return tokens.Revoke(fs.Arg(0))
+		}
+	}
+	return errors.New("unknown command")
+}
