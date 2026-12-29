@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"strings"
@@ -46,6 +47,7 @@ type handler struct {
 	mu       sync.Mutex
 	byName   map[string]*session
 	byToken  map[string]*session
+	reserved map[string]bool
 	bySecret map[string]*session
 	used     map[string]bool
 	requests int
@@ -80,19 +82,18 @@ func New(cfg Config) http.Handler {
 	if cfg.MaxHeaders <= 0 {
 		cfg.MaxHeaders = 32 << 10
 	}
-	return &handler{cfg: cfg, byName: map[string]*session{}, byToken: map[string]*session{}, bySecret: map[string]*session{}, used: map[string]bool{}}
+	return &handler{cfg: cfg, byName: map[string]*session{}, byToken: map[string]*session{}, reserved: map[string]bool{}, bySecret: map[string]*session{}, used: map[string]bool{}}
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/control" || r.URL.Path == "/data" {
-		if r.Host != "control."+h.cfg.Zone {
-			http.NotFound(w, r)
-			return
-		}
-		if r.URL.Path == "/control" {
+	if strings.EqualFold(r.Host, "control."+h.cfg.Zone) {
+		switch r.URL.Path {
+		case "/control":
 			h.control(w, r)
-		} else {
+		case "/data":
 			h.data(w, r)
+		default:
+			http.NotFound(w, r)
 		}
 		return
 	}
@@ -118,35 +119,40 @@ func (s *session) error(code string) { _ = s.send(protocol.Message{Type: "error"
 
 func (h *handler) control(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.Tokens == nil {
-		http.Error(w, "Unauthorized", 401)
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
 	id := h.cfg.Tokens.find(bearer(r))
 	if id == "" {
-		http.Error(w, "Unauthorized", 401)
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
 	h.mu.Lock()
 	_, busy := h.byToken[id]
+	busy = busy || h.reserved[id]
+	if !busy {
+		h.reserved[id] = true
+	}
 	h.mu.Unlock()
 	if busy {
-		http.Error(w, "Conflict", 409)
+		http.Error(w, "Conflict", http.StatusConflict)
 		return
 	}
+	defer func() { h.mu.Lock(); delete(h.reserved, id); h.mu.Unlock() }()
 	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 	if err != nil {
 		return
 	}
-	defer ws.CloseNow()
+	defer func() { _ = ws.CloseNow() }()
 	ws.SetReadLimit(4096)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_, b, err := ws.Read(ctx)
+	typ, b, err := ws.Read(ctx)
 	cancel()
 	if err != nil {
 		return
 	}
 	var m protocol.Message
-	if json.Unmarshal(b, &m) != nil || m.Type != "register" {
+	if typ != websocket.MessageText || json.Unmarshal(b, &m) != nil || m.Type != "register" {
 		s := &session{ws: ws}
 		s.error("protocol_error")
 		return
@@ -191,7 +197,9 @@ func (h *handler) control(w http.ResponseWriter, r *http.Request) {
 	h.byToken[id] = s
 	h.bySecret[secret] = s
 	h.used[name] = true
+	activeSessions := len(h.byName)
 	h.mu.Unlock()
+	log.Printf("tunnel registered name=%s sessions=%d", name, activeSessions)
 	defer h.closeSession(s)
 	if s.send(protocol.Message{Type: "registered", URL: "https://" + name + "." + h.cfg.Zone, SessionSecret: secret}) != nil {
 		return
@@ -208,7 +216,7 @@ func (h *handler) control(w http.ResponseWriter, r *http.Request) {
 				err := ws.Ping(ctx)
 				cancel()
 				if err != nil {
-					ws.CloseNow()
+					_ = ws.CloseNow()
 					return
 				}
 			}
@@ -245,13 +253,15 @@ func (h *handler) closeSession(s *session) {
 		delete(h.byName, s.name)
 		delete(h.byToken, s.tokenID)
 		delete(h.bySecret, s.secret)
+		activeSessions := len(h.byName)
 		h.mu.Unlock()
+		log.Printf("tunnel closed name=%s sessions=%d", s.name, activeSessions)
 		close(s.closed)
-		s.ws.CloseNow()
+		_ = s.ws.CloseNow()
 		s.mu.Lock()
 		for _, p := range s.requests {
 			if p.conn != nil {
-				p.conn.Close()
+				_ = p.conn.Close()
 			}
 		}
 		s.mu.Unlock()
@@ -271,7 +281,7 @@ func (h *handler) data(w http.ResponseWriter, r *http.Request) {
 	}
 	h.mu.Unlock()
 	if s == nil {
-		http.Error(w, "Unauthorized", 401)
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
 	s.mu.Lock()
@@ -294,13 +304,13 @@ func (h *handler) data(w http.ResponseWriter, r *http.Request) {
 	select {
 	case p.ready <- conn:
 	case <-p.done:
-		conn.Close()
+		_ = conn.Close()
 	}
 	<-p.done
 }
 
 func (h *handler) visitor(w http.ResponseWriter, r *http.Request) {
-	host := strings.TrimSuffix(r.Host, ".")
+	host := strings.ToLower(strings.TrimSuffix(r.Host, "."))
 	suffix := "." + h.cfg.Zone
 	if !strings.HasSuffix(host, suffix) {
 		http.NotFound(w, r)
@@ -320,57 +330,61 @@ func (h *handler) visitor(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.requests >= h.cfg.MaxRequests {
 		h.mu.Unlock()
-		http.Error(w, "Service Unavailable", 503)
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	s.mu.Lock()
 	if len(s.requests) >= h.cfg.MaxRequestsPerTunnel {
 		s.mu.Unlock()
 		h.mu.Unlock()
-		http.Error(w, "Service Unavailable", 503)
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	id, err := randomHex(16)
 	if err != nil {
 		s.mu.Unlock()
 		h.mu.Unlock()
-		http.Error(w, "Bad Gateway", 502)
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		return
 	}
 	p := &pending{ready: make(chan net.Conn, 1), reject: make(chan struct{}, 1), done: make(chan struct{})}
 	s.requests[id] = p
 	h.requests++
+	activeRequests := h.requests
 	s.mu.Unlock()
 	h.mu.Unlock()
+	log.Printf("request started tunnel=%s active_requests=%d", s.name, activeRequests)
 	defer func() {
 		s.mu.Lock()
 		delete(s.requests, id)
 		close(p.done)
 		if p.conn != nil {
-			p.conn.Close()
+			_ = p.conn.Close()
 		}
 		s.mu.Unlock()
 		h.mu.Lock()
 		h.requests--
+		activeRequests := h.requests
 		h.mu.Unlock()
+		log.Printf("request finished tunnel=%s active_requests=%d", s.name, activeRequests)
 	}()
 	if r.Method == http.MethodConnect || r.Header.Get("Upgrade") != "" {
-		http.Error(w, "Not Implemented", 501)
+		http.Error(w, "Not Implemented", http.StatusNotImplemented)
 		return
 	}
 	if r.ContentLength > h.cfg.MaxBody {
-		http.Error(w, "Request Entity Too Large", 413)
+		http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	if headerSize(r.Header) > h.cfg.MaxHeaders {
-		http.Error(w, "Request Header Fields Too Large", 431)
+		http.Error(w, "Request Header Fields Too Large", http.StatusRequestHeaderFieldsTooLarge)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), h.cfg.RequestTimeout)
 	defer cancel()
 	if s.send(protocol.Message{Type: "request", RequestID: id}) != nil {
 		h.closeSession(s)
-		http.Error(w, "Bad Gateway", 502)
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		return
 	}
 	var conn net.Conn
@@ -380,38 +394,39 @@ func (h *handler) visitor(w http.ResponseWriter, r *http.Request) {
 	case conn = <-p.ready:
 		select {
 		case <-s.closed:
-			http.Error(w, "Bad Gateway", 502)
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
 			return
 		default:
 		}
 	case <-p.reject:
-		http.Error(w, "Bad Gateway", 502)
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		return
 	case <-timer.C:
-		http.Error(w, "Gateway Timeout", 504)
+		http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
 		return
 	case <-ctx.Done():
+		s.mu.Lock()
+		delete(s.requests, id)
+		s.mu.Unlock()
 		if r.Context().Err() == nil {
-			http.Error(w, "Gateway Timeout", 504)
+			http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
 		}
 		_ = s.send(protocol.Message{Type: "cancel", RequestID: id})
 		return
 	case <-s.closed:
-		http.Error(w, "Bad Gateway", 502)
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		return
 	}
-	defer conn.Close()
-	deadline := time.Now().Add(h.cfg.IdleTimeout)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
+	defer func() { _ = conn.Close() }()
+	if d, ok := ctx.Deadline(); ok {
+		conn = &activityConn{Conn: conn, idle: h.cfg.IdleTimeout, total: d}
 	}
-	_ = conn.SetDeadline(deadline)
 	completed := make(chan struct{})
 	defer close(completed)
 	go func() {
 		select {
 		case <-ctx.Done():
-			conn.Close()
+			_ = conn.Close()
 		case <-completed:
 		}
 	}()
@@ -435,24 +450,24 @@ func (h *handler) visitor(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := out.Write(conn); err != nil {
 		if limited != nil && limited.exceeded {
-			http.Error(w, "Request Entity Too Large", 413)
+			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
 		} else {
-			http.Error(w, "Bad Gateway", 502)
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		}
 		return
 	}
 	response, err := http.ReadResponse(bufio.NewReader(&headerReader{r: conn, max: h.cfg.MaxHeaders}), out)
 	if err != nil {
 		if ctx.Err() != nil {
-			http.Error(w, "Gateway Timeout", 504)
+			http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
 		} else {
-			http.Error(w, "Bad Gateway", 502)
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		}
 		return
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	if headerSize(response.Header) > h.cfg.MaxHeaders || response.ContentLength > h.cfg.MaxBody {
-		http.Error(w, "Bad Gateway", 502)
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		return
 	}
 	stripHop(response.Header)
@@ -469,6 +484,28 @@ func (h *handler) visitor(w http.ResponseWriter, r *http.Request) {
 	if n, _ := response.Body.Read(extra[:]); n > 0 {
 		panic(http.ErrAbortHandler)
 	}
+}
+
+type activityConn struct {
+	net.Conn
+	idle  time.Duration
+	total time.Time
+}
+
+func (c *activityConn) deadline() time.Time {
+	d := time.Now().Add(c.idle)
+	if c.total.Before(d) {
+		return c.total
+	}
+	return d
+}
+func (c *activityConn) Read(p []byte) (int, error) {
+	_ = c.SetReadDeadline(c.deadline())
+	return c.Conn.Read(p)
+}
+func (c *activityConn) Write(p []byte) (int, error) {
+	_ = c.SetWriteDeadline(c.deadline())
+	return c.Conn.Write(p)
 }
 
 type headerReader struct {

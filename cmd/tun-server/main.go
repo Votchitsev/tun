@@ -29,8 +29,19 @@ func run(args []string) error {
 		listen := fs.String("listen", "127.0.0.1:17890", "loopback listener")
 		zone := fs.String("zone", "tun.votchitsev.dev", "public DNS zone")
 		path := fs.String("tokens", "/var/lib/tun/tokens.json", "token store")
+		maxSessions := fs.Int("max-sessions", 128, "active session limit")
+		maxRequests := fs.Int("max-requests", 64, "server request limit")
+		maxTunnelRequests := fs.Int("max-tunnel-requests", 16, "per tunnel request limit")
+		dataTimeout := fs.Duration("data-timeout", 10*time.Second, "data connection deadline")
+		requestTimeout := fs.Duration("request-timeout", 2*time.Minute, "whole request deadline")
+		idleTimeout := fs.Duration("idle-timeout", time.Minute, "data inactivity deadline")
+		maxBody := fs.Int64("max-body", 10<<20, "request and response body limit")
+		maxHeaders := fs.Int64("max-headers", 32<<10, "request and response header limit")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
+		}
+		if *maxSessions < 1 || *maxRequests < 1 || *maxTunnelRequests < 1 || *dataTimeout <= 0 || *requestTimeout <= 0 || *idleTimeout <= 0 || *maxBody < 1 || *maxHeaders < 1 || *maxHeaders > 1<<30 {
+			return errors.New("server limits must be positive and header limit at most 1 GiB")
 		}
 		host, _, err := net.SplitHostPort(*listen)
 		if err != nil {
@@ -43,8 +54,8 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		h := server.New(server.Config{Tokens: tokens, Zone: *zone})
-		srv := &http.Server{Addr: *listen, Handler: h, ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 32 << 10}
+		h := server.New(server.Config{Tokens: tokens, Zone: *zone, MaxSessions: *maxSessions, MaxRequests: *maxRequests, MaxRequestsPerTunnel: *maxTunnelRequests, DataTimeout: *dataTimeout, RequestTimeout: *requestTimeout, IdleTimeout: *idleTimeout, MaxBody: *maxBody, MaxHeaders: *maxHeaders})
+		srv := &http.Server{Addr: *listen, Handler: h, ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: int(*maxHeaders)}
 		return srv.ListenAndServe()
 	case "token":
 		if len(args) < 2 {

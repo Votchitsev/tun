@@ -58,6 +58,7 @@ func wsURL(base, path string) (string, error) {
 	}
 	u.Path = path
 	u.RawQuery = ""
+	u.Fragment = ""
 	return u.String(), nil
 }
 
@@ -73,7 +74,7 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("local service unavailable: %w", err)
 	}
-	conn.Close()
+	_ = conn.Close()
 	controlURL, err := wsURL(cfg.ServerURL, "/control")
 	if err != nil {
 		return err
@@ -141,7 +142,7 @@ func runSession(ctx context.Context, cfg Config, controlURL, dataURL string) err
 		}
 		return err
 	}
-	defer ws.CloseNow()
+	defer func() { _ = ws.CloseNow() }()
 	ws.SetReadLimit(4096)
 	if err = send(ws, protocol.Message{Type: "register", Version: 1}); err != nil {
 		return err
@@ -228,27 +229,27 @@ func serveRequest(ctx context.Context, control *websocket.Conn, dataURL, secret,
 		_ = send(control, protocol.Message{Type: "reject", RequestID: id, Reason: "local_unavailable"})
 		return
 	}
-	defer local.Close()
+	defer func() { _ = local.Close() }()
 	header := http.Header{"Authorization": []string{"Bearer " + secret}, "Tun-Request-Id": []string{id}}
 	ws, _, err := websocket.Dial(ctx, dataURL, &websocket.DialOptions{HTTPHeader: header})
 	if err != nil {
 		return
 	}
-	defer ws.CloseNow()
+	defer func() { _ = ws.CloseNow() }()
 	remote := websocket.NetConn(ctx, ws, websocket.MessageBinary)
-	defer remote.Close()
-	go func() { <-ctx.Done(); remote.Close(); local.Close() }()
+	defer func() { _ = remote.Close() }()
+	go func() { <-ctx.Done(); _ = remote.Close(); _ = local.Close() }()
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); _, _ = io.Copy(local, remote); local.Close() }()
-	go func() { defer wg.Done(); _, _ = io.Copy(remote, local); remote.Close() }()
+	go func() { defer wg.Done(); _, _ = io.Copy(local, remote); _ = local.Close() }()
+	go func() { defer wg.Done(); _, _ = io.Copy(remote, local); _ = remote.Close() }()
 	wg.Wait()
 }
 
 // NormalizeServerURL accepts an HTTPS URL without a path.
 func NormalizeServerURL(s string) (string, error) {
 	u, err := url.Parse(s)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil || u.RawQuery != "" {
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 		return "", errors.New("server URL must be an HTTPS origin")
 	}
 	return u.String(), nil
