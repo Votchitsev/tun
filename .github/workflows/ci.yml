@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+      - name: Test
+        run: go test ./...
+      - name: Vet
+        run: go vet ./...
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.16.0
+
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - name: tun-server-linux-amd64
+            package: ./cmd/tun-server
+            goos: linux
+            goarch: amd64
+          - name: tun-server-linux-arm64
+            package: ./cmd/tun-server
+            goos: linux
+            goarch: arm64
+          - name: tun-linux-amd64
+            package: ./cmd/tun
+            goos: linux
+            goarch: amd64
+          - name: tun-linux-arm64
+            package: ./cmd/tun
+            goos: linux
+            goarch: arm64
+          - name: tun-windows-amd64.exe
+            package: ./cmd/tun
+            goos: windows
+            goarch: amd64
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+      - name: Build ${{ matrix.name }}
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          PACKAGE: ${{ matrix.package }}
+          OUTPUT: ${{ matrix.name }}
+        run: go build -o "$RUNNER_TEMP/$OUTPUT" "$PACKAGE"
