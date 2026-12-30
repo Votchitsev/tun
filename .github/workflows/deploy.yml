@@ -1,4 +1,4 @@
-name: Deploy server
+name: Deliver server artifact
 
 on:
   workflow_dispatch:
@@ -46,7 +46,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  deploy:
+  deliver:
     needs: build
     runs-on: ubuntu-latest
     environment: production
@@ -55,7 +55,7 @@ jobs:
         with:
           name: tun-server-linux-amd64-${{ github.sha }}
           path: ${{ runner.temp }}/tun-release
-      - name: Verify and deliver
+      - name: Verify and deliver without activation
         env:
           TUN_DEPLOY_HOST: ${{ secrets.TUN_DEPLOY_HOST }}
           TUN_DEPLOY_KEY: ${{ secrets.TUN_DEPLOY_KEY }}
@@ -81,4 +81,6 @@ jobs:
           )
           target="tun-deploy@$TUN_DEPLOY_HOST"
           scp "${ssh_options[@]}" tun-server "$target:/var/lib/tun-deploy/incoming/$GITHUB_SHA"
-          ssh "${ssh_options[@]}" "$target" "sudo -n /usr/local/sbin/tun-deploy $GITHUB_SHA $digest"
+          remote_digest="$(ssh "${ssh_options[@]}" "$target" "sha256sum /var/lib/tun-deploy/incoming/$GITHUB_SHA" | cut -d ' ' -f 1)"
+          test "$remote_digest" = "$digest"
+          echo "Artifact $GITHUB_SHA delivered and verified on VPS"
