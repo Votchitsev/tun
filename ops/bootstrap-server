@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (( $# != 1 )) || (( EUID != 0 )); then
+  echo 'usage: sudo bootstrap-server <deploy-public-key-file>' >&2
+  exit 2
+fi
+
+public_key_file=$1
+if [[ ! -f $public_key_file || -L $public_key_file ]]; then
+  echo 'deploy public key file is missing or is a symlink' >&2
+  exit 1
+fi
+read -r key_type key_data _ < "$public_key_file"
+if [[ $key_type != ssh-ed25519 || ! $key_data =~ ^[A-Za-z0-9+/]+={0,2}$ ]]; then
+  echo 'expected one Ed25519 SSH public key' >&2
+  exit 1
+fi
+if [[ $(wc -l < "$public_key_file") -ne 1 ]]; then
+  echo 'expected exactly one SSH public key' >&2
+  exit 1
+fi
+ssh-keygen -lf "$public_key_file" > /dev/null
+
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+if [[ ! -f $script_dir/tun-deploy || ! -f $script_dir/tun-server.service ]]; then
+  echo 'bootstrap files are incomplete' >&2
+  exit 1
+fi
+
+if ! id -u tun > /dev/null 2>&1; then
+  useradd --system --home-dir /var/lib/tun --shell /usr/sbin/nologin --no-create-home tun
+fi
+if ! id -u tun-deploy > /dev/null 2>&1; then
+  useradd --system --home-dir /var/lib/tun-deploy --shell /bin/sh --no-create-home tun-deploy
+fi
+
+install -d -o root -g root -m 0755 /opt/tun /opt/tun/releases /var/lib/tun-deploy
+install -d -o tun -g tun -m 0700 /var/lib/tun
+install -d -o tun-deploy -g tun-deploy -m 0700 /var/lib/tun-deploy/incoming /var/lib/tun-deploy/.ssh
+
+authorized_keys=$(mktemp)
+trap 'rm -f -- "$authorized_keys"' EXIT
+printf 'restrict %s %s\n' "$key_type" "$key_data" > "$authorized_keys"
+install -o tun-deploy -g tun-deploy -m 0600 "$authorized_keys" /var/lib/tun-deploy/.ssh/authorized_keys
+
+install -o root -g root -m 0755 "$script_dir/tun-deploy" /usr/local/sbin/tun-deploy
+install -o root -g root -m 0644 "$script_dir/tun-server.service" /etc/systemd/system/tun-server.service
+
+sudoers_file=$(mktemp)
+trap 'rm -f -- "$authorized_keys" "$sudoers_file"' EXIT
+printf 'tun-deploy ALL=(root) NOPASSWD: /usr/local/sbin/tun-deploy\n' > "$sudoers_file"
+chmod 0440 "$sudoers_file"
+visudo -cf "$sudoers_file" > /dev/null
+install -o root -g root -m 0440 "$sudoers_file" /etc/sudoers.d/tun-deploy
+
+systemctl daemon-reload
+echo 'tun deploy access and service definition installed; service has not been started'
