@@ -1,0 +1,84 @@
+name: Deploy server
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tun-production
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require main branch
+        if: github.ref != 'refs/heads/main'
+        run: exit 1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.x'
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+      - name: Test
+        run: go test ./...
+      - name: Vet
+        run: go vet ./...
+      - uses: golangci/golangci-lint-action@db9de0fc1a667e1a49d2291a1a042dff081d78f6 # v9
+        with:
+          version: v2.16.0
+      - name: Build server
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p "$RUNNER_TEMP/tun-release"
+          go build -trimpath -buildvcs=true -o "$RUNNER_TEMP/tun-release/tun-server" ./cmd/tun-server
+          (cd "$RUNNER_TEMP/tun-release" && sha256sum tun-server > tun-server.sha256)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tun-server-linux-amd64-${{ github.sha }}
+          path: ${{ runner.temp }}/tun-release/
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tun-server-linux-amd64-${{ github.sha }}
+          path: ${{ runner.temp }}/tun-release
+      - name: Verify and deliver
+        env:
+          TUN_DEPLOY_HOST: ${{ secrets.TUN_DEPLOY_HOST }}
+          TUN_DEPLOY_KEY: ${{ secrets.TUN_DEPLOY_KEY }}
+          TUN_DEPLOY_KNOWN_HOSTS: ${{ secrets.TUN_DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          : "${TUN_DEPLOY_HOST:?missing production host}"
+          : "${TUN_DEPLOY_KEY:?missing production key}"
+          : "${TUN_DEPLOY_KNOWN_HOSTS:?missing production host key}"
+          cd "$RUNNER_TEMP/tun-release"
+          sha256sum --check --status tun-server.sha256
+          digest="$(sha256sum tun-server | cut -d ' ' -f 1)"
+          umask 077
+          printf '%s\n' "$TUN_DEPLOY_KEY" > "$RUNNER_TEMP/tun-deploy-key"
+          printf '%s\n' "$TUN_DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/tun-known-hosts"
+          ssh_options=(
+            -i "$RUNNER_TEMP/tun-deploy-key"
+            -o IdentitiesOnly=yes
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$RUNNER_TEMP/tun-known-hosts"
+            -o ConnectTimeout=10
+          )
+          target="tun-deploy@$TUN_DEPLOY_HOST"
+          scp "${ssh_options[@]}" tun-server "$target:/var/lib/tun-deploy/incoming/$GITHUB_SHA"
+          ssh "${ssh_options[@]}" "$target" "sudo -n /usr/local/sbin/tun-deploy $GITHUB_SHA $digest"
